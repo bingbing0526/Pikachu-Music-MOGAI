@@ -2276,9 +2276,9 @@
     // ===================== 各平台搜索 =====================
 
     // 网易云搜索：qijieya meting search
+    // 网易云接口偶尔会返回空数组，此时改用 joox 搜索接口获取网易云曲库结果。
     async function searchNetease(kw, page, num, runId){
       const requestLimit=Math.max(1,page||1)*Math.max(1,num||10);
-      const url=`https://api.qijieya.cn/meting/?type=search&id=${encodeURIComponent(kw)}&limit=${encodeURIComponent(requestLimit)}&server=netease`;
       let added=0;
 
       function pickQueryParam(rawUrl, key){
@@ -2291,11 +2291,28 @@
         }
       }
 
-      try{
+      async function requestSearch(server){
+        const url=`https://api.qijieya.cn/meting/?type=search&id=${encodeURIComponent(kw)}&limit=${encodeURIComponent(requestLimit)}&server=${server}`;
         const res=await fetchWithTimeout(url);
+        if(!res.ok)throw new Error(`netease search ${server}: HTTP ${res.status}`);
         const json=await res.json();
+        return Array.isArray(json) ? json : [];
+      }
+
+      try{
+        let json=[];
+        try{
+          json=await requestSearch('netease');
+        }catch(e){
+          console.warn('netease search failed, trying joox fallback',e);
+        }
         if(runId!==state.searchRunId)return 0;
-        if(!Array.isArray(json))return 0;
+
+        if(!json.length){
+          json=await requestSearch('joox');
+        }
+        if(runId!==state.searchRunId)return 0;
+        if(!json.length)return 0;
 
         json.forEach((it, idx)=>{
           const songId = pickQueryParam(it.url, 'id') || `${kw}-${idx+1}`;
