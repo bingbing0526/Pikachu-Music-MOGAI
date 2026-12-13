@@ -2301,17 +2301,24 @@
 
       try{
         let json=[];
-        try{
-          json=await requestSearch('netease');
-        }catch(e){
-          console.warn('netease search failed, trying joox fallback',e);
+        const attempts=[
+          {server:'netease', delay:0},
+          {server:'joox', delay:350},
+          {server:'joox', delay:700}
+        ];
+        for(const attempt of attempts){
+          if(attempt.delay>0){
+            await new Promise(resolve=>setTimeout(resolve, attempt.delay));
+            if(runId!==state.searchRunId)return 0;
+          }
+          try{
+            json=await requestSearch(attempt.server);
+          }catch(e){
+            console.warn(`netease search (${attempt.server}) failed`,e);
+          }
+          if(runId!==state.searchRunId)return 0;
+          if(json.length)break;
         }
-        if(runId!==state.searchRunId)return 0;
-
-        if(!json.length){
-          json=await requestSearch('joox');
-        }
-        if(runId!==state.searchRunId)return 0;
         if(!json.length)return 0;
 
         json.forEach((it, idx)=>{
