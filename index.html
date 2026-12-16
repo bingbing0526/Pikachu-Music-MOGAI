@@ -2275,11 +2275,17 @@
 
     // ===================== 各平台搜索 =====================
 
-    // 网易云搜索：qijieya meting search
-    // 网易云接口偶尔会返回空数组，此时改用 joox 搜索接口获取网易云曲库结果。
+    // 网易云搜索：优先 oiapi Music_163，异常或空结果时回退 qijieya meting
     async function searchNetease(kw, page, num, runId){
-      const requestLimit=Math.max(1,page||1)*Math.max(1,num||10);
+      const safePage=Math.max(1,page||1);
+      const safeNum=Math.max(1,num||10);
+      const requestLimit=safePage*safeNum;
       let added=0;
+
+      function toHttpsUrl(rawUrl){
+        if(!rawUrl)return null;
+        return String(rawUrl).replace(/^http:\/\//i, 'https://');
+      }
 
       function pickQueryParam(rawUrl, key){
         if(!rawUrl)return '';
@@ -2291,56 +2297,90 @@
         }
       }
 
-      async function requestSearch(server){
+      async function requestOiapiSearch(){
+        const url=`https://oiapi.net/api/Music_163?name=${encodeURIComponent(kw)}&page=${encodeURIComponent(safePage)}&limit=${encodeURIComponent(safeNum)}`;
+        const res=await fetchWithTimeout(url);
+        if(!res.ok)throw new Error(`netease oiapi search: HTTP ${res.status}`);
+        const json=await res.json();
+        const items=Array.isArray(json?.data?.items) ? json.data.items : [];
+        return items.map((it, idx)=>{
+          const songId=String(it.id || `${kw}-${idx+1}`);
+          const artist=Array.isArray(it.singers)
+            ? it.singers.map(s=>s?.name||'').filter(Boolean).join('/')
+            : (it.artist || '');
+          return {
+            songId,
+            title:it.name||'',
+            artist,
+            cover:toHttpsUrl(it.picurl||it.pic),
+            audioUrl:toHttpsUrl(it.url) || (it.id ? `https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(it.id)}` : null),
+            lrcUrl:it.id ? `https://api.injahow.cn/meting/?server=netease&type=lrc&id=${encodeURIComponent(it.id)}` : null
+          };
+        });
+      }
+
+      async function requestMetingSearch(server){
         const url=`https://api.qijieya.cn/meting/?type=search&id=${encodeURIComponent(kw)}&limit=${encodeURIComponent(requestLimit)}&server=${server}`;
         const res=await fetchWithTimeout(url);
         if(!res.ok)throw new Error(`netease search ${server}: HTTP ${res.status}`);
         const json=await res.json();
-        return Array.isArray(json) ? json : [];
+        if(!Array.isArray(json))return [];
+        return json.map((it, idx)=>{
+          const songId=pickQueryParam(it.url, 'id') || `${kw}-${idx+1}`;
+          return {
+            songId,
+            title:it.name||'',
+            artist:it.artist||'',
+            cover:toHttpsUrl(it.pic),
+            audioUrl:toHttpsUrl(it.url),
+            lrcUrl:toHttpsUrl(it.lrc)
+          };
+        });
       }
 
       try{
-        let json=[];
-        const attempts=[
-          {server:'netease', delay:0},
-          {server:'joox', delay:350},
-          {server:'joox', delay:700}
-        ];
-        for(const attempt of attempts){
-          if(attempt.delay>0){
-            await new Promise(resolve=>setTimeout(resolve, attempt.delay));
-            if(runId!==state.searchRunId)return 0;
-          }
-          try{
-            json=await requestSearch(attempt.server);
-          }catch(e){
-            console.warn(`netease search (${attempt.server}) failed`,e);
-          }
-          if(runId!==state.searchRunId)return 0;
-          if(json.length)break;
+        let items=[];
+        try{
+          items=await requestOiapiSearch();
+        }catch(e){
+          console.warn('netease search (oiapi) failed, trying meting fallback',e);
         }
-        if(!json.length)return 0;
+        if(runId!==state.searchRunId)return 0;
 
-        json.forEach((it, idx)=>{
-          const songId = pickQueryParam(it.url, 'id') || `${kw}-${idx+1}`;
+        if(!items.length){
+          const fallbackServers=['netease', 'joox'];
+          for(const srv of fallbackServers){
+            try{
+              items=await requestMetingSearch(srv);
+            }catch(e){
+              console.warn(`netease search (${srv}) failed`,e);
+            }
+            if(runId!==state.searchRunId)return 0;
+            if(items.length)break;
+          }
+        }
+        if(!items.length)return 0;
+
+        items.forEach((it, idx)=>{
+          const songId=it.songId || `${kw}-${idx+1}`;
           const uid=`netease-${songId}`;
           if(state.trackMap.has(uid))return;
 
           const track={
             uid,
             source:'netease',
-            displayIndex:idx+1,
+            displayIndex:(safePage-1)*safeNum+idx+1,
             keyword:kw,
 
             songid:songId,
-            title:it.name||'',
+            title:it.title||'',
             artist:it.artist||'',
             album:'',
 
-            cover:it.pic||null,
-            audioUrl:it.url||null,
+            cover:it.cover||null,
+            audioUrl:it.audioUrl||null,
             lrc:null,
-            lrcUrl:it.lrc||null,
+            lrcUrl:it.lrcUrl||null,
 
             detailsLoaded:false,
             quality:null,
@@ -2351,7 +2391,7 @@
           added++;
         });
 
-      }catch(e){console.error('netease(qijieya meting)',e);}
+      }catch(e){console.error('netease search failed',e);}
       return added;
     }
 
@@ -2620,14 +2660,14 @@
 
     // ===================== 各平台详情 =====================
 
-    // 网易云详情：搜索结果已返回播放、封面、歌词接口，这里只补全缓存歌曲和歌词内容
+    // 网易云详情：补全播放地址与歌词内容（优先 injahow meting，兼容旧缓存链接）
     async function fetchNeteaseDetails(track){
       if(track.songid){
-        if(!track.audioUrl){
-          track.audioUrl=`https://api.qijieya.cn/meting/?server=netease&type=url&id=${encodeURIComponent(track.songid)}`;
+        if(!track.audioUrl || String(track.audioUrl).includes('api.qijieya.cn')){
+          track.audioUrl=`https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(track.songid)}`;
         }
-        if(!track.lrcUrl){
-          track.lrcUrl=`https://api.qijieya.cn/meting/?server=netease&type=lrc&id=${encodeURIComponent(track.songid)}`;
+        if(!track.lrcUrl || String(track.lrcUrl).includes('api.qijieya.cn')){
+          track.lrcUrl=`https://api.injahow.cn/meting/?server=netease&type=lrc&id=${encodeURIComponent(track.songid)}`;
         }
       }
 
